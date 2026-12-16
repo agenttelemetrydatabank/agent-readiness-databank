@@ -1,0 +1,33 @@
+{
+  "generated_at": "2026-12-16T17:53:23Z",
+  "total_domains_scanned": 20,
+  "metrics": {
+    "pct_with_llms_txt": 10.0,
+    "pct_with_openapi": 5.0,
+    "pct_blocking_gptbot": 25.0,
+    "pct_blocking_claudebot": 25.0,
+    "pct_waf_protected": 5.0
+  },
+  "top_agent_ready_domains": [
+    "cloudflare.com",
+    "centinel-analytica.com",
+    "apple.com",
+    "amazonaws.com",
+    "microsoft.com",
+    "google.com",
+    "youtube.com",
+    "akamaiedge.net",
+    "akamai.net",
+    "ezviz7.com",
+    "hicloudcam.com",
+    "gwfb.net",
+    "googleapis.com",
+    "linkedin.com",
+    "gstatic.com",
+    "twitter.com",
+    "instagram.com",
+    "fbcdn.net",
+    "facebook.com",
+    "azure.com"
+  ]
+}

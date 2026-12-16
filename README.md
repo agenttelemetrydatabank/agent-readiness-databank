@@ -1,2 +1,125 @@
-# agent-readiness-databank
-Zero-cost Agent-Readiness Telemetry Data Bank: daily scanner, GitHub Pages CDN, Cloudflare Worker edge API with Stripe billing, and MCP server.
+# Agent-Readiness Telemetry Data Bank
+
+A zero-cost ($0/month), fully automated data pipeline, Cloudflare Worker edge API, and Model Context Protocol (MCP) server that probes the top 10,000 websites daily for AI-agent compatibility.
+
+## Architecture
+
+1. **Daily Scanner (GitHub Actions + Python `httpx` / `asyncio`)**
+   - `scripts/fetch_domains.py` downloads the latest Tranco Top 1M list and writes the top 10,000 valid domains to `data/domains.txt` (retaining the previous list if the download fails).
+   - `scripts/probe.py` concurrently probes each domain's homepage friction/WAF headers, `robots.txt` policies (`GPTBot`, `ClaudeBot`, `Google-Extended`, `CCBot`), and AI discovery endpoints (`/llms.txt`, `/llms-full.txt`, `/openapi.json`, `/swagger.json`, `/.well-known/ai-plugin.json`).
+   - `.github/workflows/daily_scan.yml` runs daily at 02:00 UTC and commits compact JSON files to `docs/`.
+
+2. **Zero-Cost Storage & CDN (GitHub Pages)**
+   - Static JSON files live in `docs/index.json` and `docs/domains/<domain>.json` and are served globally over HTTPS via GitHub Pages.
+
+3. **Edge API & Monetization Layer (Cloudflare Workers + KV + Stripe)**
+   - Proxies GitHub Pages with 1-hour edge caching (`cacheTtl: 3600`).
+   - Exempts `/`, `/llms.txt`, `/openapi.json`, `/v1/subscribe`, `/v1/webhook/stripe`, and `/v1/success` from rate limiting.
+   - Enforces a 100 requests/day per-IP free tier on `/v1/domain/*` and `/v1/stats` via Cloudflare KV (`API_KEYS`), and unlocks unlimited requests with `Authorization: Bearer <token>`.
+   - Serverless Stripe Checkout (`GET /v1/subscribe`) + Web Crypto HMAC-SHA256 webhook (`POST /v1/webhook/stripe`) auto-provisions `ar_live_` API keys in KV and displays them at `GET /v1/success?session_id={CHECKOUT_SESSION_ID}`.
+
+4. **MCP Server (`mcp-server/`)**
+   - Stdio Model Context Protocol server exposing `check_domain_agent_readiness` and `get_databank_global_stats` to Claude Desktop, Cursor, and other MCP clients.
+
+## Repository Layout
+
+```text
+agent-readiness-databank/
+├── .github/workflows/daily_scan.yml
+├── scripts/
+│   ├── fetch_domains.py
+│   ├── probe.py
+│   └── requirements.txt
+├── worker/
+│   ├── src/index.ts
+│   ├── wrangler.toml
+│   ├── tsconfig.json
+│   └── package.json
+├── mcp-server/
+│   ├── src/index.ts
+│   ├── tsconfig.json
+│   └── package.json
+├── docs/
+│   ├── .nojekyll
+│   ├── index.json
+│   └── domains/example.com.json
+└── README.md
+```
+
+## Deterministic Scoring Rules
+
+Every domain starts at `agent_score = 50` (clamped to `[0, 100]`):
+
+- `+25` if `/llms.txt` or `/llms-full.txt` returns HTTP `200`, `Content-Type` is `text/plain` or `text/markdown` (rejecting `text/html`), and body > 50 bytes.
+- `+15` if `/openapi.json`, `/swagger.json`, or `/.well-known/ai-plugin.json` returns HTTP `200` and valid JSON containing `openapi`, `swagger`, or `schema_version`.
+- `+10` if `robots.txt` was fetched and neither `GPTBot` nor `ClaudeBot` is disallowed.
+- `-20` if `robots.txt` explicitly disallows `GPTBot` or `ClaudeBot`.
+- `-30` if homepage `GET https://{domain}/` returns HTTP `403`, `429`, or `503`.
+- `-25` if WAF/anti-bot friction is detected (`cf-mitigated`, `x-datadome`, `x-akamai-transformed`, `x-sucuri-id`, `x-px-*`, or Cloudflare `403`/`503`/challenge interstitial).
+
+### Recommended Strategy
+
+1. `direct_api_or_llms_txt` — `openapi_spec.exists` or `llms_txt.exists` (or `llms_full_txt.exists`)
+2. `lightweight_http_fetch` — `agent_score >= 50`
+3. `stealth_browser_with_proxy` — WAF detected or homepage returned `403` / `429` / `503`
+4. `headless_browser` — all other cases
+
+## Quickstart & Deployment
+
+### 1. Local Scanner Test
+
+```bash
+pip install -r scripts/requirements.txt
+python scripts/fetch_domains.py
+python scripts/probe.py --limit 20
+```
+
+### 2. Push to GitHub & Enable GitHub Pages
+
+```bash
+git init
+git add .
+git commit -m "feat: initial agent-readiness telemetry data bank"
+git branch -M main
+git remote add origin https://github.com/YOUR_GITHUB_USERNAME/agent-readiness-databank.git
+git push -u origin main
+```
+
+In your GitHub repository: **Settings → Pages → Source → Deploy from a branch**, select `main` and `/docs`, then click **Save**.
+
+### 3. Provision Cloudflare KV & Deploy the Worker
+
+```bash
+cd worker
+npm install
+npx wrangler login
+npx wrangler kv namespace create API_KEYS
+```
+
+Update `worker/wrangler.toml` with your `GITHUB_PAGES_BASE_URL` and the KV namespace `id`, then provision a test key and deploy:
+
+```bash
+npx wrangler kv key put --binding=API_KEYS "key:test_123" '{"tier":"pro"}'
+npx wrangler deploy
+```
+
+### 4. Build & Run the MCP Server
+
+```bash
+cd mcp-server
+npm install
+npm run build
+DATABANK_API_URL="https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev" \
+DATABANK_API_KEY="test_123" \
+npm start
+```
+
+### 5. Verify Live Endpoints
+
+```bash
+curl -i https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/llms.txt
+curl -s https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/openapi.json | head -c 400
+curl -s https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/v1/stats
+curl -s -H "Authorization: Bearer test_123" \
+  https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/v1/domain/example.com
+```

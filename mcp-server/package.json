@@ -1,0 +1,23 @@
+{
+  "name": "agent-readiness-mcp-server",
+  "version": "1.0.0",
+  "description": "Model Context Protocol (MCP) stdio server for querying the Agent-Readiness Telemetry Data Bank API.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "agent-readiness-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.11.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "^5.8.2"
+  }
+}

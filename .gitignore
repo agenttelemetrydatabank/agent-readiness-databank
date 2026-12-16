@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / TypeScript / Cloudflare
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+*.log
+
+# OS
+.DS_Store

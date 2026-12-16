@@ -1,0 +1,16 @@
+name = "agent-readiness-api"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+[vars]
+GITHUB_PAGES_BASE_URL = "https://agenttelemetrydatabank.github.io/agent-readiness-databank"
+STRIPE_MODE = "subscription"
+
+[[kv_namespaces]]
+binding = "API_KEYS"
+id = "REPLACE_WITH_KV_ID"
+
+# Configure Stripe secrets via Wrangler CLI (never commit secrets to wrangler.toml):
+#   npx wrangler secret put STRIPE_SECRET_KEY
+#   npx wrangler secret put STRIPE_PRICE_ID
+#   npx wrangler secret put STRIPE_WEBHOOK_SECRET
