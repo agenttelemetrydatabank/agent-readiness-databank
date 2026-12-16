@@ -17,7 +17,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -46,6 +46,7 @@ jobs:
           git add docs/ data/
           if [ -n "$(git status --porcelain)" ]; then
             git commit -m "chore(scan): update agent-readiness telemetry ($(date -u +'%Y-%m-%d'))"
+            git pull --rebase origin main
             git push
           else
             echo "No telemetry changes to commit."

@@ -18,7 +18,7 @@ import httpx
 USER_AGENT = "AgentReadinessBot/1.0 (+https://github.com)"
 DEFAULT_INPUT = Path("data/domains.txt")
 DEFAULT_OUTPUT_DIR = Path("docs")
-DEFAULT_CONCURRENCY = 60
+DEFAULT_CONCURRENCY = 100
 
 RATE_LIMIT_HEADER_KEYS = ("x-ratelimit-limit", "ratelimit-limit", "retry-after")
 CAPTCHA_BODY_MARKERS = (
@@ -375,14 +375,31 @@ async def probe_domain(
     semaphore: asyncio.Semaphore,
     domain: str,
     domains_dir: Path,
+    progress: dict[str, Any],
 ) -> dict[str, Any]:
     """Probe a single domain and write its compact JSON record to docs/domains/<domain>.json."""
     async with semaphore:
-        friction_signals, robots_policy, discovery = await asyncio.gather(
-            check_homepage(client, domain),
-            check_robots(client, domain),
-            check_discovery_endpoints(client, domain),
-        )
+        friction_signals = await check_homepage(client, domain)
+        if friction_signals["http_status"] == 0:
+            # Host is unreachable over HTTPS/HTTP (e.g. DNS-only or dead host); skip follow-up timeouts
+            robots_policy = {
+                "robots_txt_found": False,
+                "gptbot": "unspecified",
+                "claudebot": "unspecified",
+                "google_extended": "unspecified",
+                "ccbot": "unspecified",
+            }
+            discovery = {
+                "llms_txt": {"exists": False, "url": None, "bytes": 0},
+                "llms_full_txt": {"exists": False, "url": None, "bytes": 0},
+                "openapi_spec": {"exists": False, "url": None},
+                "ai_plugin_json": {"exists": False, "url": None},
+            }
+        else:
+            robots_policy, discovery = await asyncio.gather(
+                check_robots(client, domain),
+                check_discovery_endpoints(client, domain),
+            )
 
     agent_score, recommended_strategy = compute_score_and_strategy(
         discovery, robots_policy, friction_signals
@@ -402,6 +419,14 @@ async def probe_domain(
     serialized = json.dumps(record, separators=(",", ":"))
     async with aiofiles.open(out_path, "w", encoding="utf-8") as fh:
         await fh.write(serialized)
+
+    progress["done"] += 1
+    if progress["done"] % 1000 == 0 or progress["done"] == progress["total"]:
+        elapsed = time.perf_counter() - progress["start"]
+        print(
+            f"Progress: {progress['done']}/{progress['total']} domains scanned ({elapsed:.1f}s)",
+            flush=True,
+        )
 
     return record
 
@@ -480,18 +505,20 @@ async def run_probe(
     (output_dir / ".nojekyll").touch(exist_ok=True)
 
     semaphore = asyncio.Semaphore(concurrency)
-    limits = httpx.Limits(max_connections=100, max_keepalive_connections=50)
-    timeout = httpx.Timeout(6.0, connect=3.0)
+    limits = httpx.Limits(max_connections=350, max_keepalive_connections=150)
+    timeout = httpx.Timeout(4.5, connect=2.5, pool=10.0)
+    progress = {"done": 0, "total": len(domains), "start": time.perf_counter()}
 
     async with httpx.AsyncClient(
         http2=True,
         follow_redirects=True,
+        max_redirects=3,
         timeout=timeout,
         limits=limits,
         headers={"User-Agent": USER_AGENT},
     ) as client:
         tasks = [
-            probe_domain(client, semaphore, domain, domains_dir)
+            probe_domain(client, semaphore, domain, domains_dir, progress)
             for domain in domains
         ]
         records = await asyncio.gather(*tasks)

@@ -64,6 +64,15 @@ Every domain starts at `agent_score = 50` (clamped to `[0, 100]`):
 3. `stealth_browser_with_proxy` — WAF detected or homepage returned `403` / `429` / `503`
 4. `headless_browser` — all other cases
 
+## Live Endpoints
+
+- **Edge API:** https://agent-readiness-api.iykykblog.workers.dev
+- **Agent Docs (`llms.txt`):** https://agent-readiness-api.iykykblog.workers.dev/llms.txt
+- **OpenAPI 3.1.0 Spec:** https://agent-readiness-api.iykykblog.workers.dev/openapi.json
+- **GitHub Pages CDN:** https://agenttelemetrydatabank.github.io/agent-readiness-databank/
+- **Pro Monthly ($9/month):** https://agent-readiness-api.iykykblog.workers.dev/v1/subscribe
+- **Lifetime Early-Adopter ($19 one-time):** https://agent-readiness-api.iykykblog.workers.dev/v1/subscribe?plan=lifetime
+
 ## Quickstart & Deployment
 
 ### 1. Local Scanner Test
@@ -74,32 +83,25 @@ python scripts/fetch_domains.py
 python scripts/probe.py --limit 20
 ```
 
-### 2. Push to GitHub & Enable GitHub Pages
+### 2. Clone & GitHub Pages
 
 ```bash
-git init
-git add .
-git commit -m "feat: initial agent-readiness telemetry data bank"
-git branch -M main
-git remote add origin https://github.com/YOUR_GITHUB_USERNAME/agent-readiness-databank.git
-git push -u origin main
+git clone https://github.com/agenttelemetrydatabank/agent-readiness-databank.git
+cd agent-readiness-databank
 ```
 
-In your GitHub repository: **Settings → Pages → Source → Deploy from a branch**, select `main` and `/docs`, then click **Save**.
+GitHub Pages is served from branch `main` folder `/docs` at https://agenttelemetrydatabank.github.io/agent-readiness-databank/.
 
-### 3. Provision Cloudflare KV & Deploy the Worker
+### 3. Deploy the Cloudflare Worker
 
 ```bash
 cd worker
 npm install
 npx wrangler login
-npx wrangler kv namespace create API_KEYS
-```
-
-Update `worker/wrangler.toml` with your `GITHUB_PAGES_BASE_URL` and the KV namespace `id`, then provision a test key and deploy:
-
-```bash
-npx wrangler kv key put --binding=API_KEYS "key:test_123" '{"tier":"pro"}'
+npx wrangler secret put STRIPE_SECRET_KEY
+npx wrangler secret put STRIPE_PRICE_ID
+npx wrangler secret put STRIPE_LIFETIME_PRICE_ID
+npx wrangler secret put STRIPE_WEBHOOK_SECRET
 npx wrangler deploy
 ```
 
@@ -109,17 +111,16 @@ npx wrangler deploy
 cd mcp-server
 npm install
 npm run build
-DATABANK_API_URL="https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev" \
-DATABANK_API_KEY="test_123" \
+DATABANK_API_URL="https://agent-readiness-api.iykykblog.workers.dev" \
+DATABANK_API_KEY="YOUR_API_KEY" \
 npm start
 ```
 
 ### 5. Verify Live Endpoints
 
 ```bash
-curl -i https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/llms.txt
-curl -s https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/openapi.json | head -c 400
-curl -s https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/v1/stats
-curl -s -H "Authorization: Bearer test_123" \
-  https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev/v1/domain/example.com
+curl -i https://agent-readiness-api.iykykblog.workers.dev/llms.txt
+curl -s https://agent-readiness-api.iykykblog.workers.dev/openapi.json | head -c 400
+curl -s https://agent-readiness-api.iykykblog.workers.dev/v1/stats
+curl -s https://agent-readiness-api.iykykblog.workers.dev/v1/domain/cloudflare.com
 ```
