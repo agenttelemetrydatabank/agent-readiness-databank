@@ -8,7 +8,7 @@ STRIPE_MODE = "subscription"
 
 [[kv_namespaces]]
 binding = "API_KEYS"
-id = "REPLACE_WITH_KV_ID"
+id = "5b6b8de50f93498b9e93757d52512a74"
 
 # Configure Stripe secrets via Wrangler CLI (never commit secrets to wrangler.toml):
 #   npx wrangler secret put STRIPE_SECRET_KEY
