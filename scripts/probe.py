@@ -158,23 +158,40 @@ def parse_robots_txt(content: str) -> dict[str, str]:
 
 
 async def check_homepage(client: httpx.AsyncClient, domain: str) -> dict[str, Any]:
-    """Fetch https://{domain}/ (falling back to http:// only on connect/SSL error)."""
+    """Fetch https://{domain}/ (falling back to http:// only on connect/SSL error), reading at most 16KB."""
     start = time.perf_counter()
-    response: httpx.Response | None = None
+    status_code: int | None = None
+    headers: httpx.Headers | None = None
+    body_chunks: list[bytes] = []
 
+    async def fetch_snippet(url: str) -> bool:
+        nonlocal status_code, headers
+        async with client.stream("GET", url) as resp:
+            status_code = resp.status_code
+            headers = resp.headers
+            total = 0
+            async for chunk in resp.aiter_bytes(chunk_size=4096):
+                body_chunks.append(chunk)
+                total += len(chunk)
+                if total >= 16384:
+                    break
+            return True
+
+    fetched = False
     try:
-        response = await client.get(f"https://{domain}/")
+        fetched = await fetch_snippet(f"https://{domain}/")
     except (httpx.ConnectError, httpx.RemoteProtocolError):
         try:
-            response = await client.get(f"http://{domain}/")
+            body_chunks.clear()
+            fetched = await fetch_snippet(f"http://{domain}/")
         except Exception:
-            response = None
+            fetched = False
     except Exception:
-        response = None
+        fetched = False
 
     elapsed_ms = int((time.perf_counter() - start) * 1000)
 
-    if response is None:
+    if not fetched or status_code is None or headers is None:
         return {
             "http_status": 0,
             "waf_detected": "none",
@@ -183,16 +200,15 @@ async def check_homepage(client: httpx.AsyncClient, domain: str) -> dict[str, An
             "response_time_ms": elapsed_ms,
         }
 
-    # Inspect only the first 8KB of body text to keep memory and CPU usage low
-    body_snippet = response.text[:8192] if response.content else ""
+    body_snippet = b"".join(body_chunks)[:8192].decode("utf-8", errors="ignore")
     waf_detected, captcha_likely = detect_waf_and_captcha(
-        response.status_code, response.headers, body_snippet
+        status_code, headers, body_snippet
     )
-    lower_keys = {k.lower() for k in response.headers.keys()}
+    lower_keys = {k.lower() for k in headers.keys()}
     rate_limit_headers = any(k in lower_keys for k in RATE_LIMIT_HEADER_KEYS)
 
     return {
-        "http_status": response.status_code,
+        "http_status": status_code,
         "waf_detected": waf_detected,
         "captcha_likely": captcha_likely,
         "rate_limit_headers": rate_limit_headers,
@@ -377,29 +393,47 @@ async def probe_domain(
     domains_dir: Path,
     progress: dict[str, Any],
 ) -> dict[str, Any]:
-    """Probe a single domain and write its compact JSON record to docs/domains/<domain>.json."""
+    """Probe a single domain with a hard 12s wall-clock cap and write its compact JSON record."""
+    default_friction: dict[str, Any] = {
+        "http_status": 0,
+        "waf_detected": "none",
+        "captcha_likely": False,
+        "rate_limit_headers": False,
+        "response_time_ms": 0,
+    }
+    default_robots: dict[str, Any] = {
+        "robots_txt_found": False,
+        "gptbot": "unspecified",
+        "claudebot": "unspecified",
+        "google_extended": "unspecified",
+        "ccbot": "unspecified",
+    }
+    default_discovery: dict[str, Any] = {
+        "llms_txt": {"exists": False, "url": None, "bytes": 0},
+        "llms_full_txt": {"exists": False, "url": None, "bytes": 0},
+        "openapi_spec": {"exists": False, "url": None},
+        "ai_plugin_json": {"exists": False, "url": None},
+    }
+
+    async def _do_probe() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        friction = await check_homepage(client, domain)
+        if friction["http_status"] == 0:
+            return friction, default_robots, default_discovery
+        robots, disc = await asyncio.gather(
+            check_robots(client, domain),
+            check_discovery_endpoints(client, domain),
+        )
+        return friction, robots, disc
+
     async with semaphore:
-        friction_signals = await check_homepage(client, domain)
-        if friction_signals["http_status"] == 0:
-            # Host is unreachable over HTTPS/HTTP (e.g. DNS-only or dead host); skip follow-up timeouts
-            robots_policy = {
-                "robots_txt_found": False,
-                "gptbot": "unspecified",
-                "claudebot": "unspecified",
-                "google_extended": "unspecified",
-                "ccbot": "unspecified",
-            }
-            discovery = {
-                "llms_txt": {"exists": False, "url": None, "bytes": 0},
-                "llms_full_txt": {"exists": False, "url": None, "bytes": 0},
-                "openapi_spec": {"exists": False, "url": None},
-                "ai_plugin_json": {"exists": False, "url": None},
-            }
-        else:
-            robots_policy, discovery = await asyncio.gather(
-                check_robots(client, domain),
-                check_discovery_endpoints(client, domain),
+        try:
+            friction_signals, robots_policy, discovery = await asyncio.wait_for(
+                _do_probe(), timeout=12.0
             )
+        except Exception:
+            friction_signals = default_friction
+            robots_policy = default_robots
+            discovery = default_discovery
 
     agent_score, recommended_strategy = compute_score_and_strategy(
         discovery, robots_policy, friction_signals
@@ -504,24 +538,30 @@ async def run_probe(
     domains_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / ".nojekyll").touch(exist_ok=True)
 
-    semaphore = asyncio.Semaphore(concurrency)
-    limits = httpx.Limits(max_connections=350, max_keepalive_connections=150)
-    timeout = httpx.Timeout(4.5, connect=2.5, pool=10.0)
+    limits = httpx.Limits(max_connections=350, max_keepalive_connections=50)
+    timeout = httpx.Timeout(4.5, connect=2.5, pool=8.0)
     progress = {"done": 0, "total": len(domains), "start": time.perf_counter()}
 
-    async with httpx.AsyncClient(
-        http2=True,
-        follow_redirects=True,
-        max_redirects=3,
-        timeout=timeout,
-        limits=limits,
-        headers={"User-Agent": USER_AGENT},
-    ) as client:
-        tasks = [
-            probe_domain(client, semaphore, domain, domains_dir, progress)
-            for domain in domains
-        ]
-        records = await asyncio.gather(*tasks)
+    batch_size = 500
+    records: list[dict[str, Any]] = []
+
+    for offset in range(0, len(domains), batch_size):
+        batch = domains[offset : offset + batch_size]
+        semaphore = asyncio.Semaphore(concurrency)
+        async with httpx.AsyncClient(
+            http2=True,
+            follow_redirects=True,
+            max_redirects=3,
+            timeout=timeout,
+            limits=limits,
+            headers={"User-Agent": USER_AGENT},
+        ) as client:
+            tasks = [
+                probe_domain(client, semaphore, domain, domains_dir, progress)
+                for domain in batch
+            ]
+            batch_records = await asyncio.gather(*tasks)
+            records.extend(batch_records)
 
     master_index = build_master_index(records)
     index_path = output_dir / "index.json"
