@@ -3,6 +3,7 @@ export interface Env {
   API_KEYS: KVNamespace;
   STRIPE_SECRET_KEY?: string;
   STRIPE_PRICE_ID?: string;
+  STRIPE_LIFETIME_PRICE_ID?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_MODE?: string;
 }
@@ -186,11 +187,13 @@ ${origin}
 
 ## Authentication, Rate Limits & Upgrade
 - **Free Tier (no key):** ${FREE_DAILY_LIMIT} requests per IP per UTC day.
-- **Pro Unlimited Tier:** Upgrade at ${origin}/v1/subscribe to receive an instant \`ar_live_...\` API key via Stripe Checkout.
+- **Pro Monthly ($9/month):** Upgrade at ${origin}/v1/subscribe to receive an instant \`ar_live_...\` API key via Stripe Checkout.
+- **Lifetime Early-Adopter ($19 one-time):** Purchase at ${origin}/v1/subscribe?plan=lifetime for unlimited lifetime access with no recurring subscription.
 - **Using Your Key:** Pass \`Authorization: Bearer <YOUR_API_KEY>\` on \`/v1/*\` requests for unlimited daily access.
 
 ## Billing Endpoints
-- \`GET /v1/subscribe\` — Redirects to Stripe Checkout to purchase an unlimited Pro API key.
+- \`GET /v1/subscribe\` — Redirects to Stripe Checkout for the $9/month Pro subscription.
+- \`GET /v1/subscribe?plan=lifetime\` — Redirects to Stripe Checkout for the $19 one-time Lifetime Early-Adopter key.
 - \`GET /v1/success?session_id={CHECKOUT_SESSION_ID}\` — Returns the provisioned API key (HTML or JSON when \`Accept: application/json\` is sent).
 
 ## Response Schema (\`/v1/domain/{domain}\`)
@@ -521,7 +524,16 @@ function buildOpenApiSpec(origin: string): Record<string, unknown> {
       "/v1/subscribe": {
         get: {
           operationId: "startProSubscriptionCheckout",
-          summary: "Redirect to Stripe Checkout to obtain an unlimited Pro API key",
+          summary: "Redirect to Stripe Checkout for $9/month Pro or $19 one-time Lifetime API key",
+          parameters: [
+            {
+              name: "plan",
+              in: "query",
+              required: false,
+              description: "Pricing plan: 'monthly' ($9/mo, default) or 'lifetime' ($19 one-time early-adopter)",
+              schema: { type: "string", enum: ["monthly", "lifetime"], default: "monthly" },
+            },
+          ],
           responses: {
             "303": {
               description: "Redirect to Stripe Checkout Session URL",
@@ -578,22 +590,32 @@ function buildOpenApiSpec(origin: string): Record<string, unknown> {
 }
 
 async function handleSubscribe(url: URL, env: Env): Promise<Response> {
-  if (!env.STRIPE_SECRET_KEY || !env.STRIPE_PRICE_ID) {
+  const requestedPlan = (url.searchParams.get("plan") || "monthly").trim().toLowerCase();
+  const isLifetime = requestedPlan === "lifetime";
+
+  const priceId = isLifetime ? env.STRIPE_LIFETIME_PRICE_ID : env.STRIPE_PRICE_ID;
+  if (!env.STRIPE_SECRET_KEY || !priceId) {
     return jsonResponse(
       {
         error: "billing_not_configured",
-        message:
-          "Stripe checkout is not configured on this Worker. Set STRIPE_SECRET_KEY and STRIPE_PRICE_ID via wrangler secret put.",
+        message: isLifetime
+          ? "Lifetime checkout is not configured on this Worker. Set STRIPE_SECRET_KEY and STRIPE_LIFETIME_PRICE_ID via wrangler secret put."
+          : "Stripe checkout is not configured on this Worker. Set STRIPE_SECRET_KEY and STRIPE_PRICE_ID via wrangler secret put.",
       },
       503
     );
   }
 
-  const mode = env.STRIPE_MODE === "payment" ? "payment" : "subscription";
+  const mode = isLifetime
+    ? "payment"
+    : env.STRIPE_MODE === "payment"
+      ? "payment"
+      : "subscription";
   const form = new URLSearchParams();
   form.set("mode", mode);
-  form.set("line_items[0][price]", env.STRIPE_PRICE_ID);
+  form.set("line_items[0][price]", priceId);
   form.set("line_items[0][quantity]", "1");
+  form.set("metadata[plan]", isLifetime ? "lifetime" : "pro");
   form.set(
     "success_url",
     `${url.origin}/v1/success?session_id={CHECKOUT_SESSION_ID}`
@@ -672,6 +694,7 @@ async function handleStripeWebhook(
         id?: string;
         customer_email?: string | null;
         customer_details?: { email?: string | null };
+        metadata?: { plan?: string };
       };
     };
   };
@@ -704,6 +727,7 @@ async function handleStripeWebhook(
 
     const customerEmail =
       session.customer_details?.email ?? session.customer_email ?? null;
+    const tier = session.metadata?.plan === "lifetime" ? "lifetime" : "pro";
     const apiKey = generateApiKey();
     const createdAt = new Date().toISOString();
 
@@ -711,7 +735,7 @@ async function handleStripeWebhook(
       env.API_KEYS.put(
         `key:${apiKey}`,
         JSON.stringify({
-          tier: "pro",
+          tier,
           email: customerEmail,
           created_at: createdAt,
         })
@@ -915,12 +939,14 @@ async function enforceAuthAndRateLimit(
 
   if (currentCount >= FREE_DAILY_LIMIT) {
     const upgradeUrl = `${origin}/v1/subscribe`;
+    const lifetimeUrl = `${origin}/v1/subscribe?plan=lifetime`;
     return jsonResponse(
       {
         error: "rate_limit_exceeded",
         limit: FREE_DAILY_LIMIT,
         upgrade_url: upgradeUrl,
-        message: `Free-tier limit of 100 requests per day reached for this IP. Upgrade for unlimited access at ${upgradeUrl} and pass your key via 'Authorization: Bearer <token>'.`,
+        lifetime_url: lifetimeUrl,
+        message: `Free-tier limit of 100 requests per day reached for this IP. Upgrade for $9/month at ${upgradeUrl} or $19 one-time lifetime access at ${lifetimeUrl}, then pass your key via 'Authorization: Bearer <token>'.`,
       },
       429,
       { "Retry-After": String(RATE_LIMIT_TTL_SECONDS) }
