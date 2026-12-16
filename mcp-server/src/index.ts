@@ -5,7 +5,7 @@ import { z } from "zod";
 
 const API_BASE_URL = (
   process.env.DATABANK_API_URL ||
-  "https://agent-readiness-api.YOUR_SUBDOMAIN.workers.dev"
+  "https://agent-readiness-api.iykykblog.workers.dev"
 ).replace(/\/+$/, "");
 
 function sanitizeDomainInput(raw: string): string {
