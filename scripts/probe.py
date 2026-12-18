@@ -21,6 +21,12 @@ DEFAULT_OUTPUT_DIR = Path("docs")
 DEFAULT_CONCURRENCY = 100
 
 RATE_LIMIT_HEADER_KEYS = ("x-ratelimit-limit", "ratelimit-limit", "retry-after")
+# Domains excluded from the public top_agent_ready_domains showcase list only.
+# They stay in the dataset and in all metrics; these are generated/test domains
+# whose perfect scores would misrepresent the ranking (added 2026-12-18).
+TOP_LIST_EXCLUSIONS = {
+    "r2zb9by05ne1mdf3-a.com",
+}
 CAPTCHA_BODY_MARKERS = (
     "cf-browser-verification",
     "just a moment...",
@@ -512,7 +518,9 @@ def build_master_index(records: list[dict[str, Any]]) -> dict[str, Any]:
             "pct_blocking_claudebot": pct(blocking_claudebot),
             "pct_waf_protected": pct(waf_protected),
         },
-        "top_agent_ready_domains": [r["domain"] for r in ranked[:25]],
+        "top_agent_ready_domains": [
+            r["domain"] for r in ranked if r["domain"] not in TOP_LIST_EXCLUSIONS
+        ][:25],
     }
 
 
