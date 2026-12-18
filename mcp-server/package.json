@@ -1,6 +1,7 @@
 {
   "name": "@agenttelemetrydatabank/mcp-server",
-  "version": "1.0.0",
+  "version": "1.0.1",
+  "mcpName": "io.github.agenttelemetrydatabank/agent-readiness-databank",
   "description": "Model Context Protocol (MCP) stdio server for querying the Agent-Readiness Telemetry Data Bank API.",
   "license": "MIT",
   "type": "module",
