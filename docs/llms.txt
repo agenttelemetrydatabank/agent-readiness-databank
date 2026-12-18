@@ -1,0 +1,27 @@
+# Agent-Readiness Telemetry Data Bank API
+
+> Daily AI-agent compatibility telemetry for the top 10,000 web domains, served at the edge.
+
+## Base URL
+
+https://agent-readiness-api.iykykblog.workers.dev
+
+## Endpoints
+
+- GET /llms.txt and GET /openapi.json on the base URL: discovery docs and the OpenAPI 3.1.0 spec (exempt from rate limits).
+- GET /v1/domain/{domain}: agent-readiness score, discovery artifacts (llms.txt, OpenAPI, ai-plugin.json), robots.txt AI-bot policy, WAF/friction signals, and recommended_strategy for one domain.
+- GET /v1/stats: global adoption metrics across all scanned domains plus the top 25 highest-scoring agent-ready domains.
+
+## Plans
+
+- Free: 100 requests per IP per UTC day, no signup.
+- Pro Monthly ($9/month): https://agent-readiness-api.iykykblog.workers.dev/v1/subscribe
+- Lifetime Early-Adopter ($19 one-time): https://agent-readiness-api.iykykblog.workers.dev/v1/subscribe?plan=lifetime
+
+## MCP Server
+
+npm: @agenttelemetrydatabank/mcp-server (stdio). Tools: check_domain_agent_readiness, get_databank_global_stats.
+
+## Contact
+
+agenttelemetrydatabank@gmail.com
