@@ -43,6 +43,36 @@ TARGET_ROBOTS_BOTS = {
     "ccbot": "ccbot",
 }
 
+# Transport-level failures (no HTTP response received) are retried once and,
+# if they still fail, recorded as check_status "unknown" — never as a negative
+# result. A check that received any HTTP response is "ok" (definitive).
+TRANSPORT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+    httpx.NetworkError,
+)
+
+
+async def fetch_with_retry(
+    client: httpx.AsyncClient, url: str
+) -> httpx.Response | None:
+    """GET a URL, retrying once after a short backoff on transport errors.
+
+    Returns the response (any status code), or None if no response could be
+    obtained at all — the caller must treat None as "unknown", not "absent".
+    """
+    try:
+        return await client.get(url)
+    except TRANSPORT_ERRORS:
+        await asyncio.sleep(0.7)
+        try:
+            return await client.get(url)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -186,10 +216,23 @@ async def check_homepage(client: httpx.AsyncClient, domain: str) -> dict[str, An
     fetched = False
     try:
         fetched = await fetch_snippet(f"https://{domain}/")
-    except (httpx.ConnectError, httpx.RemoteProtocolError):
+    except TRANSPORT_ERRORS:
+        # One retry with backoff before giving up on https; connect/protocol
+        # errors then fall back to plain http as before.
+        await asyncio.sleep(0.7)
         try:
             body_chunks.clear()
-            fetched = await fetch_snippet(f"http://{domain}/")
+            status_code = None
+            headers = None
+            fetched = await fetch_snippet(f"https://{domain}/")
+        except (httpx.ConnectError, httpx.RemoteProtocolError):
+            try:
+                body_chunks.clear()
+                status_code = None
+                headers = None
+                fetched = await fetch_snippet(f"http://{domain}/")
+            except Exception:
+                fetched = False
         except Exception:
             fetched = False
     except Exception:
@@ -230,12 +273,13 @@ async def check_robots(client: httpx.AsyncClient, domain: str) -> dict[str, Any]
         "claudebot": "unspecified",
         "google_extended": "unspecified",
         "ccbot": "unspecified",
+        "check_status": "ok",
     }
 
-    try:
-        response = await client.get(f"https://{domain}/robots.txt")
-    except Exception:
-        return default_policy
+    response = await fetch_with_retry(client, f"https://{domain}/robots.txt")
+    if response is None:
+        # No response at all: the check failed, it did not find "no robots.txt".
+        return {**default_policy, "check_status": "unknown"}
 
     content_type = response.headers.get("content-type", "").lower()
     if response.status_code != 200 or "text/html" in content_type:
@@ -245,6 +289,7 @@ async def check_robots(client: httpx.AsyncClient, domain: str) -> dict[str, Any]
     return {
         "robots_txt_found": True,
         **parsed,
+        "check_status": "ok",
     }
 
 
@@ -252,29 +297,31 @@ async def check_text_discovery(
     client: httpx.AsyncClient, url: str
 ) -> dict[str, Any]:
     """Check /llms.txt or /llms-full.txt with strict text/plain or text/markdown validation."""
-    try:
-        response = await client.get(url)
-    except Exception:
-        return {"exists": False, "url": None, "bytes": 0}
+    response = await fetch_with_retry(client, url)
+    if response is None:
+        return {"exists": False, "url": None, "bytes": 0, "check_status": "unknown"}
+
+    absent = {"exists": False, "url": None, "bytes": 0, "check_status": "ok"}
 
     if response.status_code != 200:
-        return {"exists": False, "url": None, "bytes": 0}
+        return absent
 
     content_type = response.headers.get("content-type", "").lower()
     if "text/html" in content_type:
-        return {"exists": False, "url": None, "bytes": 0}
+        return absent
 
     if not ("text/plain" in content_type or "text/markdown" in content_type):
-        return {"exists": False, "url": None, "bytes": 0}
+        return absent
 
     body_bytes = len(response.content)
     if body_bytes <= 50:
-        return {"exists": False, "url": None, "bytes": 0}
+        return absent
 
     return {
         "exists": True,
         "url": str(response.url),
         "bytes": body_bytes,
+        "check_status": "ok",
     }
 
 
@@ -282,32 +329,34 @@ async def check_json_discovery(
     client: httpx.AsyncClient, url: str, required_keys: tuple[str, ...]
 ) -> dict[str, Any]:
     """Check a JSON discovery endpoint and verify it parses as an object containing expected keys."""
-    try:
-        response = await client.get(url)
-    except Exception:
-        return {"exists": False, "url": None}
+    response = await fetch_with_retry(client, url)
+    if response is None:
+        return {"exists": False, "url": None, "check_status": "unknown"}
+
+    absent = {"exists": False, "url": None, "check_status": "ok"}
 
     if response.status_code != 200:
-        return {"exists": False, "url": None}
+        return absent
 
     content_type = response.headers.get("content-type", "").lower()
     if "text/html" in content_type:
-        return {"exists": False, "url": None}
+        return absent
 
     try:
         payload = response.json()
     except Exception:
-        return {"exists": False, "url": None}
+        return absent
 
     if not isinstance(payload, dict):
-        return {"exists": False, "url": None}
+        return absent
 
     if not any(key in payload for key in required_keys):
-        return {"exists": False, "url": None}
+        return absent
 
     return {
         "exists": True,
         "url": str(response.url),
+        "check_status": "ok",
     }
 
 
@@ -335,7 +384,16 @@ async def check_discovery_endpoints(
         )
     )
 
-    openapi_spec = openapi_res if openapi_res["exists"] else swagger_res
+    if openapi_res["exists"]:
+        openapi_spec = openapi_res
+    elif swagger_res["exists"]:
+        openapi_spec = swagger_res
+    elif openapi_res["check_status"] == "ok":
+        openapi_spec = openapi_res
+    elif swagger_res["check_status"] == "ok":
+        openapi_spec = swagger_res
+    else:
+        openapi_spec = openapi_res
 
     return {
         "llms_txt": llms_txt,
@@ -399,7 +457,7 @@ async def probe_domain(
     domains_dir: Path,
     progress: dict[str, Any],
 ) -> dict[str, Any]:
-    """Probe a single domain with a hard 12s wall-clock cap and write its compact JSON record."""
+    """Probe a single domain with a hard 30s wall-clock cap and write its compact JSON record."""
     default_friction: dict[str, Any] = {
         "http_status": 0,
         "waf_detected": "none",
@@ -407,18 +465,22 @@ async def probe_domain(
         "rate_limit_headers": False,
         "response_time_ms": 0,
     }
+    # Defaults used when a check never ran or the whole probe failed: every
+    # check is marked "unknown" so an unmeasured value is never published as a
+    # negative result.
     default_robots: dict[str, Any] = {
         "robots_txt_found": False,
         "gptbot": "unspecified",
         "claudebot": "unspecified",
         "google_extended": "unspecified",
         "ccbot": "unspecified",
+        "check_status": "unknown",
     }
     default_discovery: dict[str, Any] = {
-        "llms_txt": {"exists": False, "url": None, "bytes": 0},
-        "llms_full_txt": {"exists": False, "url": None, "bytes": 0},
-        "openapi_spec": {"exists": False, "url": None},
-        "ai_plugin_json": {"exists": False, "url": None},
+        "llms_txt": {"exists": False, "url": None, "bytes": 0, "check_status": "unknown"},
+        "llms_full_txt": {"exists": False, "url": None, "bytes": 0, "check_status": "unknown"},
+        "openapi_spec": {"exists": False, "url": None, "check_status": "unknown"},
+        "ai_plugin_json": {"exists": False, "url": None, "check_status": "unknown"},
     }
 
     async def _do_probe() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -434,20 +496,42 @@ async def probe_domain(
     async with semaphore:
         try:
             friction_signals, robots_policy, discovery = await asyncio.wait_for(
-                _do_probe(), timeout=12.0
+                _do_probe(), timeout=30.0
             )
         except Exception:
             friction_signals = default_friction
             robots_policy = default_robots
             discovery = default_discovery
 
-    agent_score, recommended_strategy = compute_score_and_strategy(
-        discovery, robots_policy, friction_signals
-    )
+    # scan_status: "ok" only when the homepage responded and every check
+    # completed. "homepage_failed" when no homepage response was obtained.
+    # "partial" when the homepage responded but at least one check could not
+    # be completed. Non-ok records carry agent_score null and are excluded
+    # from every published statistic (see build_master_index).
+    if friction_signals["http_status"] == 0:
+        scan_status = "homepage_failed"
+    elif (
+        robots_policy.get("check_status") == "unknown"
+        or any(
+            item.get("check_status") == "unknown" for item in discovery.values()
+        )
+    ):
+        scan_status = "partial"
+    else:
+        scan_status = "ok"
+
+    if scan_status == "ok":
+        agent_score, recommended_strategy = compute_score_and_strategy(
+            discovery, robots_policy, friction_signals
+        )
+    else:
+        agent_score = None
+        recommended_strategy = "unknown"
 
     record = {
         "domain": domain,
         "scanned_at": utc_now_iso(),
+        "scan_status": scan_status,
         "agent_score": agent_score,
         "recommended_strategy": recommended_strategy,
         "discovery": discovery,
@@ -472,33 +556,40 @@ async def probe_domain(
 
 
 def build_master_index(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate global telemetry metrics and top 25 agent-ready domains."""
+    """Aggregate global telemetry metrics and top 25 agent-ready domains.
+
+    Only records with scan_status "ok" enter the metric denominators or the
+    top list. Failed and partial scans are counted as coverage, never as
+    negative results.
+    """
     total = len(records)
+    ok_records = [r for r in records if r.get("scan_status") == "ok"]
+    probed = len(ok_records)
 
     def pct(count: int) -> float:
-        return round((count / total) * 100, 2) if total > 0 else 0.0
+        return round((count / probed) * 100, 2) if probed > 0 else 0.0
 
     with_llms = sum(
         1
-        for r in records
+        for r in ok_records
         if r["discovery"]["llms_txt"]["exists"]
         or r["discovery"]["llms_full_txt"]["exists"]
     )
     with_openapi = sum(
-        1 for r in records if r["discovery"]["openapi_spec"]["exists"]
+        1 for r in ok_records if r["discovery"]["openapi_spec"]["exists"]
     )
     blocking_gptbot = sum(
-        1 for r in records if r["robots_policy"]["gptbot"] == "disallowed"
+        1 for r in ok_records if r["robots_policy"]["gptbot"] == "disallowed"
     )
     blocking_claudebot = sum(
-        1 for r in records if r["robots_policy"]["claudebot"] == "disallowed"
+        1 for r in ok_records if r["robots_policy"]["claudebot"] == "disallowed"
     )
     waf_protected = sum(
-        1 for r in records if r["friction_signals"]["waf_detected"] != "none"
+        1 for r in ok_records if r["friction_signals"]["waf_detected"] != "none"
     )
 
     ranked = sorted(
-        records,
+        ok_records,
         key=lambda r: (
             -r["agent_score"],
             -(1 if r["discovery"]["llms_txt"]["exists"] else 0),
@@ -511,6 +602,9 @@ def build_master_index(records: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "generated_at": utc_now_iso(),
         "total_domains_scanned": total,
+        "successfully_probed": probed,
+        "scan_failed_or_partial": total - probed,
+        "coverage_pct": round((probed / total) * 100, 2) if total > 0 else 0.0,
         "metrics": {
             "pct_with_llms_txt": pct(with_llms),
             "pct_with_openapi": pct(with_openapi),
