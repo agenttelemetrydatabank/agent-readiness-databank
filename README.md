@@ -1,4 +1,5 @@
 # Agent-Readiness Telemetry Data Bank
+[![Agent Readiness Databank MCP server](https://mcprush.com/badge/agent-readiness-databank-mcp/card.svg)](https://mcprush.com/to/agent-readiness-databank-mcp?ref=badge)
 
 **Before your agent burns tokens on the wrong approach, check how the target site treats agents.**
 
